@@ -1,0 +1,248 @@
+#include <Arduino.h>      // Arduino 기본 함수 사용을 위한 라이브러리
+#include <FS.h>           // 파일 시스템 제어 라이브러리
+#include <SD.h>           // SD 카드 제어 라이브러리
+#include <SPI.h>          // SPI 통신 라이브러리
+#include "driver/i2s.h"   // ESP32 I2S 오디오 출력 드라이버
+
+// =========================
+// SD 카드 핀
+// =========================
+#define SD_CS   10        // SD 카드 CS 핀
+#define SD_MOSI 11        // SD 카드 MOSI 핀
+#define SD_SCK  12        // SD 카드 SCK 핀
+#define SD_MISO 13        // SD 카드 MISO 핀
+
+// =========================
+// MAX98357 I2S 핀
+// =========================
+#define I2S_WS   39       // MAX98357 LRCLK / WS 핀
+#define I2S_SCK  16       // MAX98357 BCLK 핀
+#define I2S_SD   14       // MAX98357 DIN 데이터 핀
+
+// =========================
+// LED
+// =========================
+#define LED_PIN 7         // 재생 상태 표시 LED 핀
+
+// =========================
+// WAV 파일
+// =========================
+#define WAV_FILE "/voice.wav"   // 재생할 WAV 파일 이름
+
+// 재생 볼륨 증폭
+#define PLAY_GAIN 8       // 오디오 출력 증폭 배수
+
+#define I2S_PORT I2S_NUM_0   // 사용할 I2S 포트 번호
+
+SPIClass sdSPI(HSPI);     // HSPI 객체 생성
+File wavFile;             // WAV 파일 객체 생성
+
+// =========================
+// I2S Speaker 초기화
+// =========================
+bool initI2SSpeaker() {
+
+  i2s_config_t i2s_config = {
+
+    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX), // I2S 마스터 송신 모드
+    .sample_rate = 16000,                                // 샘플링 속도 16KHz
+    .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,        // 16비트 오디오 출력
+    .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,         // 모노 출력
+    .communication_format = I2S_COMM_FORMAT_STAND_I2S,  // 표준 I2S 포맷 사용
+    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,            // 인터럽트 우선순위
+    .dma_buf_count = 8,                                  // DMA 버퍼 개수
+    .dma_buf_len = 512,                                  // DMA 버퍼 길이
+    .use_apll = false,                                   // APLL 사용 안함
+    .tx_desc_auto_clear = true,                          // 버퍼 자동 클리어
+    .fixed_mclk = 0                                      // MCLK 미사용
+  };
+
+  i2s_pin_config_t pin_config = {
+
+    .bck_io_num = I2S_SCK,               // BCLK 핀 설정
+    .ws_io_num = I2S_WS,                 // LRCLK 핀 설정
+    .data_out_num = I2S_SD,              // 오디오 데이터 출력 핀
+    .data_in_num = I2S_PIN_NO_CHANGE     // 입력 미사용
+  };
+
+  esp_err_t err;                         // 에러 저장 변수
+
+  err = i2s_driver_install(I2S_PORT, &i2s_config, 0, NULL); // I2S 드라이버 설치
+
+  if (err != ESP_OK) {
+
+    Serial.println("I2S 드라이버 설치 실패"); // 설치 실패 메시지 출력
+    return false;
+  }
+
+  err = i2s_set_pin(I2S_PORT, &pin_config); // I2S 핀 설정
+
+  if (err != ESP_OK) {
+
+    Serial.println("I2S 핀 설정 실패"); // 핀 설정 실패 메시지 출력
+    i2s_driver_uninstall(I2S_PORT);     // 드라이버 제거
+    return false;
+  }
+
+  i2s_zero_dma_buffer(I2S_PORT); // DMA 버퍼 초기화
+  return true;                   // 초기화 성공 반환
+}
+
+// =========================
+// I2S 종료
+// =========================
+void deinitI2S() {
+
+  i2s_driver_uninstall(I2S_PORT); // I2S 드라이버 제거
+}
+
+// =========================
+// SD 카드 초기화
+// =========================
+bool initSDCard() {
+
+  sdSPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS); // SPI 시작
+
+  if (!SD.begin(SD_CS, sdSPI)) {
+
+    Serial.println("SD 카드 초기화 실패"); // SD 초기화 실패 메시지
+    return false;
+  }
+
+  uint8_t cardType = SD.cardType(); // 카드 타입 읽기
+
+  if (cardType == CARD_NONE) {
+
+    Serial.println("SD 카드가 없습니다."); // 카드 없음 메시지
+    return false;
+  }
+
+  Serial.println("SD 카드 초기화 완료"); // SD 초기화 성공 메시지
+  return true;
+}
+
+// =========================
+// 16비트 오디오 증폭
+// =========================
+void applyPlayGain(uint8_t *buffer, int bytesRead) {
+
+  for (int i = 0; i + 1 < bytesRead; i += 2) {
+
+    int16_t sample = (int16_t)(buffer[i] | (buffer[i + 1] << 8)); // 16비트 샘플 조합
+
+    int32_t amplified = sample * PLAY_GAIN; // 볼륨 증폭
+
+    if (amplified > 32767) {
+
+      amplified = 32767; // 최대값 제한
+
+    } else if (amplified < -32768) {
+
+      amplified = -32768; // 최소값 제한
+    }
+
+    buffer[i]     = amplified & 0xFF;         // 하위 바이트 저장
+    buffer[i + 1] = (amplified >> 8) & 0xFF; // 상위 바이트 저장
+  }
+}
+
+// =========================
+// WAV 재생 함수
+// =========================
+void playWav() {
+
+  wavFile = SD.open(WAV_FILE); // WAV 파일 열기
+
+  if (!wavFile) {
+
+    Serial.println("WAV 파일 열기 실패"); // 파일 오픈 실패 메시지
+    return;
+  }
+
+  wavFile.seek(44); // WAV 헤더(44바이트) 건너뛰기
+
+  if (!initI2SSpeaker()) {
+
+    wavFile.close(); // 실패 시 파일 닫기
+    return;
+  }
+
+  digitalWrite(LED_PIN, HIGH); // 재생 시작 LED ON
+
+  Serial.println("재생 시작");
+
+  uint8_t buffer[2048]; // 오디오 버퍼 생성
+
+  while (wavFile.available()) {
+
+    int bytesRead = wavFile.read(buffer, sizeof(buffer)); // SD에서 데이터 읽기
+
+    if (bytesRead > 0) {
+
+      applyPlayGain(buffer, bytesRead); // 오디오 볼륨 증폭
+
+      size_t bytesWritten;
+
+      i2s_write(
+
+        I2S_PORT,
+        buffer,
+        bytesRead,
+        &bytesWritten,
+        portMAX_DELAY
+      ); // I2S로 스피커 출력
+    }
+
+    yield();   // RTOS 작업 양보
+    delay(1);  // CPU 안정화
+  }
+
+  wavFile.close(); // 파일 닫기
+
+  deinitI2S(); // I2S 종료
+
+  digitalWrite(LED_PIN, LOW); // LED OFF
+
+  Serial.println("재생 완료");
+}
+
+// =========================
+// SETUP
+// =========================
+void setup() {
+
+  Serial.begin(115200); // 시리얼 시작
+
+  delay(1000); // 초기 안정화 대기
+
+  pinMode(LED_PIN, OUTPUT); // LED 출력 설정
+
+  digitalWrite(LED_PIN, LOW); // LED OFF
+
+  Serial.println("ESP32-S3 WAV PLAYER");
+
+  Serial.println("SD: CS=10, MOSI=11, SCK=12, MISO=13");
+
+  Serial.println("MAX98357: WS=39, SCK=16, SD=14");
+
+  if (!initSDCard()) {
+
+    Serial.println("SD 카드 오류");
+
+    while (1) {
+
+      delay(1000); // SD 오류 시 무한 정지
+    }
+  }
+
+  delay(1000); // 안정화 대기
+
+  playWav(); // WAV 파일 재생 시작
+}
+
+// =========================
+// LOOP
+// =========================
+void loop() {
+
+}
